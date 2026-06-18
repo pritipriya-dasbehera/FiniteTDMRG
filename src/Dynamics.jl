@@ -9,13 +9,44 @@ using ..Hamiltonian.Heisenberg: build_mpo
 export TruncationParams
 export thermal_state
 export realtime_correlation
+export realtime_correlation_allsites
 export mz, szsz
 
 # -----------------------------------------------------------------------
+# Observables
+# -----------------------------------------------------------------------
+
+"""
+    mz(psi, sites) -> Float64
+
+Mean magnetization per physical spin: (1/N) Σᵢ ⟨Sᵢᶻ⟩.
+Only physical sites (odd indices) are included.
+"""
+function mz(psi::MPS, sites::Vector{<:Index})
+    N    = length(sites) ÷ 2
+    vals = expect(psi, "Sz")
+    return sum(vals[1:2:end]) / N
+end
+
+"""
+    szsz(psi, sites, i, j) -> Float64
+
+Equal-time spin-spin correlator ⟨Sᵢᶻ Sⱼᶻ⟩ between physical spins i and j.
+"""
+function szsz(psi::MPS, sites::Vector{<:Index}, i::Int, j::Int)
+    pi = 2i - 1
+    pj = 2j - 1
+
+    if pi > pj
+        pi, pj = pj, pi
+    end
+
+    C = correlation_matrix(psi, "Sz", "Sz"; sites=pi:2:pj)
+    return real(C[1, end])
+end
+
+# -----------------------------------------------------------------------
 # TruncationParams
-#
-# Bundles the two MPS truncation knobs that appear in every apply() call.
-# Pass a single struct rather than threading cutoff/maxdim everywhere.
 # -----------------------------------------------------------------------
 
 """
@@ -26,12 +57,6 @@ MPS truncation settings forwarded to `ITensors.apply`.
 # Fields
 - `cutoff  :: Float64`  — singular-value cutoff
 - `maxdim  :: Int`      — maximum bond dimension
-
-# Example
-```julia
-trunc = TruncationParams(1e-12, 200)
-thermal_state(psi0, sites, beta; trunc=trunc)
-```
 """
 struct TruncationParams
     cutoff :: Float64
@@ -84,19 +109,10 @@ function thermal_state(
 end
 
 # -----------------------------------------------------------------------
-# Real-time dynamical correlator
+# On-site real-time correlator  C(t) = ⟨Sᵢᶻ(t) Sᵢᶻ(0)⟩_β
 #
-# Computes the retarded spin-spin correlation function:
-#
-#   C(t) = ⟨Sᵢᶻ(t) Sᵢᶻ(0)⟩_β  =  ⟨ψ_t| Sᵢᶻ |φ_t⟩ / Z(β)
-#
-# where
-#   |φ⟩  = Sᵢᶻ |ψ(β)⟩           — excitation applied at t=0
-#   |ψ_t⟩, |φ_t⟩                 — both states evolved forward by e^{-iHt}
-#   Z(β) = ⟨ψ(β)|ψ(β)⟩          — norm² of the purified state = partition fn
-#
-# Evolving both bra and ket avoids the need to compute ⟨ψ|e^{+iHt} Sz e^{-iHt}|ψ⟩
-# at each step; instead the operator stays fixed and both states move.
+# Kept for backward compatibility and single-site diagnostics.
+# For S(q,ω) use realtime_correlation_allsites instead.
 # -----------------------------------------------------------------------
 
 """
@@ -107,11 +123,11 @@ end
                          kwargs...)
     -> (times::Vector{Float64}, corrs::Vector{ComplexF64})
 
-Compute C(t) = ⟨Sᵢᶻ(t)Sᵢᶻ(0)⟩ from the purified state `psi`.
+Compute C(t) = ⟨Sᵢᶻ(t)Sᵢᶻ(0)⟩_β from the purified state `psi`.
 
 Both the excited state |φ⟩ = Sᵢᶻ|ψ⟩ and the reference state |ψ⟩ are
-evolved forward with the same real-time Trotter gates, and the correlator
-is normalized by Z(β) = ‖psi‖².
+evolved forward with the same real-time Trotter gates. Correlator is
+normalized by Z(β) = ‖psi‖².
 
 `kwargs` are forwarded to `Hamiltonian.trotter_gates` (e.g. `h=0.5`).
 """
@@ -125,75 +141,95 @@ function realtime_correlation(
     model=Hamiltonian.Heisenberg,
     kwargs...
 )
+    ts, C_jt = realtime_correlation_allsites(
+        psi, sites, i;
+        dt=dt, tmax=tmax, trunc=trunc, model=model, kwargs...
+    )
+
+    # C_jt[j, t_idx]: extract the diagonal j = i (probe = source)
+    # Since allsites returns rows indexed 1..N over physical sites,
+    # row i corresponds to physical spin i.
+    return ts, C_jt[i, :]
+end
+
+# -----------------------------------------------------------------------
+# Full spatial correlator  C(j, t) = ⟨Sⱼᶻ(t) Sᵢ₀ᶻ(0)⟩_β
+#
+# Fix the source at physical site i0 (center site for S(q,ω)).
+# At each time step measure ⟨ψ_t | Sⱼᶻ | φ_t⟩ / Z for ALL probe
+# sites j simultaneously using ITensors.expect on the shifted MPS.
+#
+# Key identity used:
+#   ⟨ψ_t| Sⱼᶻ |φ_t⟩ = inner(psi_t', apply(op("Sz", sites[pj]), phi_t, [pj]))
+#
+# This is O(N) extra work per time step (one operator application per
+# physical site), which is negligible compared to the Trotter step itself.
+# -----------------------------------------------------------------------
+
+"""
+    realtime_correlation_allsites(psi, sites, i0;
+                                   dt=0.05, tmax=10.0,
+                                   trunc=TruncationParams(),
+                                   model=Hamiltonian.Heisenberg,
+                                   kwargs...)
+    -> (times::Vector{Float64}, C_jt::Matrix{ComplexF64})
+
+Compute C(j, t) = ⟨Sⱼᶻ(t) Sᵢ₀ᶻ(0)⟩_β for all physical sites j,
+with the excitation fixed at the center site i0 = (N+1)÷2.
+
+Returns:
+- `times`  : length-T vector of time points
+- `C_jt`   : N × T matrix;  C_jt[j, k] = C(j, times[k])
+
+This is the input needed for the spatial + temporal Fourier transforms
+that produce S(q,ω). See `SpectralFunction.compute_sqw`.
+"""
+function realtime_correlation_allsites(
+    psi::MPS,
+    sites::Vector{<:Index},
+    i0::Int;
+    dt::Float64=0.05,
+    tmax::Float64=10.0,
+    trunc::TruncationParams=TruncationParams(),
+    model=Hamiltonian.Heisenberg,
+    kwargs...
+)
+    N     = length(sites) ÷ 2
     gates = Hamiltonian.trotter_gates(sites, im * dt; model=model, kwargs...)
 
-    # Partition function: norm² of the unnormalized purified state
-    # For a normalized psi this equals 1, but after imaginary-time evolution
-    # without final normalization it encodes Z(β).  We accept either convention
-    # by always computing it explicitly here.
+    # Z(β) = norm² of the purified state (partition function in the
+    # purification picture; equals 1 if psi was normalized after cooling)
+#     println("hi, printing this to check if it's updated")
     norm_sq = real(inner(psi', psi))
 
-    # |φ⟩ = Sᵢᶻ |ψ⟩  — excitation at physical site i (doubled index 2i-1)
-    p     = 2i - 1
-    phi   = apply(op("Sz", sites[p]), psi, [p])
+    # Source: apply Sᵢ₀ᶻ at the doubled-chain index for physical site i0
+    p0  = 2i0 - 1
+    phi = apply(op("Sz", sites[p0]), psi, [p0])
 
     psi_t = copy(psi)
 
-    times = Float64[]
-    corrs = ComplexF64[]
-    t     = 0.0
+    nsteps = round(Int, tmax / dt)
+    times  = [k * dt for k in 0:nsteps]
+    C_jt   = zeros(ComplexF64, N, length(times))
 
-    while t <= tmax + 1e-12
-        push!(times, t)
+    for (k, _) in enumerate(times)
+        # Measure ⟨ψ_t | Sⱼᶻ | φ_t⟩ for every physical site j
+        for j in 1:N
+            pj       = 2j - 1
+            phi_Sz   = apply(op("Sz", sites[pj]), phi, [pj])
+            C_jt[j, k] = inner(psi_t', phi_Sz) / norm_sq
+        end
 
-        # C(t) = ⟨ψ_t| Sᵢᶻ |φ_t⟩ / Z(β)
-        c = inner(psi_t', apply(op("Sz", sites[p]), phi, [p])) / norm_sq
-        push!(corrs, c)
-
-        # Advance both states by dt
-        phi   = apply(gates, phi;   cutoff=trunc.cutoff, maxdim=trunc.maxdim)
-        psi_t = apply(gates, psi_t; cutoff=trunc.cutoff, maxdim=trunc.maxdim)
-
-        t += dt
+        # Advance both states by dt (skip on last step to avoid wasted work)
+        if k < length(times)
+            phi   = apply(gates, phi;   cutoff=trunc.cutoff, maxdim=trunc.maxdim)
+            psi_t = apply(gates, psi_t; cutoff=trunc.cutoff, maxdim=trunc.maxdim)
+        end
     end
 
-    return times, corrs
+    return times, C_jt
 end
 
-# -----------------------------------------------------------------------
-# Observables
-# -----------------------------------------------------------------------
 
-"""
-    mz(psi, sites) -> Float64
-
-Mean magnetization per physical spin: (1/N) Σᵢ ⟨Sᵢᶻ⟩.
-Only physical sites (odd indices) are included.
-"""
-function mz(psi::MPS, sites::Vector{<:Index})
-    N    = length(sites) ÷ 2
-    vals = expect(psi, "Sz")
-    return sum(vals[1:2:end]) / N
-end
-
-"""
-    szsz(psi, sites, i, j) -> Float64
-
-Equal-time spin-spin correlator ⟨Sᵢᶻ Sⱼᶻ⟩ between physical spins i and j.
-Uses `correlation_matrix` restricted to the physical sites between i and j.
-"""
-function szsz(psi::MPS, sites::Vector{<:Index}, i::Int, j::Int)
-    pi = 2i - 1
-    pj = 2j - 1
-
-    # correlation_matrix requires pi <= pj
-    if pi > pj
-        pi, pj = pj, pi
-    end
-
-    C = correlation_matrix(psi, "Sz", "Sz"; sites=pi:2:pj)
-
-    return real(C[1, end])
-end
 
 end # module Dynamics
