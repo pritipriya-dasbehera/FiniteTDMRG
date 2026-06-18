@@ -116,21 +116,40 @@ Returns:
 """
 function spatial_ft(C_jt::Matrix{ComplexF64}, i0::Int)
     N, T = size(C_jt)
-#     q_vals = 2π .* collect(-0.5:1/N:0.5)[1:end-1]
-    q_vals = 2π .* collect(-0.5:1/N:0.5)
-    C_qt = zeros(ComplexF64, N+1, T)
-    for k in 1:N+1                          # loop over wavevectors
-        q = q_vals[k]
-        for t in 1:T                      # loop over time steps
+
+    # 1. Standing wave modes k_n for n = 1..N
+    ks = [π * n / (N + 1) for n in 1:N]
+
+    # 2. Symmetric grid spanning [0, 2π] of size 2N + 3 (uniform spacing Δk = π/(N+1))
+    q_vals = vcat(0.0, ks, π, 2π .- reverse(ks), 2π)
+
+    # 3. Sine transform + sign correction
+    C_qt_sym = zeros(ComplexF64, 2N + 3, T)
+    pre = sqrt(2.0 / (N + 1))
+
+    for n in 1:N
+        k_n = ks[n]
+        factor = pre * sign(sin(k_n * i0))
+
+        for t in 1:T
             acc = zero(ComplexF64)
-            for j in 1:N                  # loop over real-space sites
-                acc += C_jt[j, t] * exp(-im * q * (j - i0))
+            for j in 1:N
+                acc += C_jt[j, t] * sin(k_n * j)
             end
-            C_qt[k, t] = acc
+            val = factor * acc
+
+            # Map symmetrically to the [0, 2π] grid:
+            # Index 1: 0.0 (value 0)
+            # Index 2 to N+1: ks (value val)
+            # Index N+2: π (value 0)
+            # Index N+3 to 2N+2: 2π - reverse(ks) (value val from reverse mapping)
+            # Index 2N+3: 2π (value 0)
+            C_qt_sym[1 + n, t] = val
+            C_qt_sym[2N + 3 - n, t] = val
         end
     end
 
-    return q_vals, C_qt
+    return q_vals, C_qt_sym
 end
 
 # -----------------------------------------------------------------------
@@ -205,7 +224,6 @@ function temporal_ft(
     dt = times[2] - times[1]
 
     # omega grid: same spacing as fftfreq(T, 1/dt) * 2π, but centered and sorted
-#     omega_vals = 2π .* collect(-0.5:1/T:0.5)[1:end-1] ./ dt
     omega_vals = 2π .* collect(-0.5:1/T:0.5) ./ dt
 
     S_qw = zeros(Float64, N, T+1)
@@ -219,13 +237,69 @@ function temporal_ft(
                 # e^{+iomegat} convention (matches your fft+conj approach)
                 acc += C_qt[k, t_idx] * exp(im * omega * t)
             end
-#             S_qw[k, m] = real(acc) * dt
             S_qw[k, m] = real(acc) * dt
         end
     end
-#     println(omega_vals)
 
     return omega_vals, S_qw
+end
+
+"""
+    temporal_ft(C_qt, times, omega_vals, η; window_type, gaussian_sigma) -> Matrix{Float64}
+
+Perform the physical temporal Fourier transform matching `heis_sqw_obc.jl`:
+    S(q, ω) = 1/π Re ∫_0^Tmax e^{(iω - η)t} W(t) C(q, t) dt
+using trapezoidal integration.
+"""
+function temporal_ft(
+    C_qt::Matrix{ComplexF64},
+    times::Vector{Float64},
+    omega_vals::Vector{Float64},
+    η::Float64;
+    window_type::Symbol = :none,
+    gaussian_sigma::Union{Real, Nothing} = nothing
+)
+    N, T = size(C_qt)
+    dt = times[2] - times[1]
+    Tmax = times[end]
+    σ = isnothing(gaussian_sigma) ? Tmax / 4 : Float64(gaussian_sigma)
+
+    nomega = length(omega_vals)
+    S_qw = zeros(Float64, N, nomega)
+
+    # Initialize integration weights (trapezoidal rule)
+    weights = ones(Float64, T)
+    if T > 1
+        weights[1] = 0.5
+        weights[end] = 0.5
+    end
+
+    # Apply selected window function
+    for it in 1:T
+        t = times[it]
+        if window_type == :hann
+            weights[it] *= cos(π * t / (2.0 * Tmax))^2
+        elseif window_type == :gaussian
+            weights[it] *= exp(-t^2 / (2.0 * σ^2))
+        elseif window_type == :none
+            # No additional windowing
+        else
+            error("Unknown window_type: $window_type. Choose :none, :hann, or :gaussian.")
+        end
+    end
+
+    # Integrate over time for each frequency ω and mode index k
+    for (iω, ω) in enumerate(omega_vals)
+        # Decay and Fourier oscillation kernel: W(t) * e^{(iω - η)t}
+        kernel = weights .* cis.(ω .* times) .* exp.(-η .* times)
+
+        for k in 1:N
+            val = sum(kernel .* C_qt[k, :])
+            S_qw[k, iω] = (dt / π) * real(val)
+        end
+    end
+
+    return S_qw
 end
 
 # -----------------------------------------------------------------------
@@ -233,60 +307,35 @@ end
 # -----------------------------------------------------------------------
 
 """
-    compute_sqw(C_jt, times, i0; sigma=nothing, shift=true)
+    compute_sqw(C_jt, times, i0; η=0.08, omega_vals=nothing, window_type=:none, sigma=nothing, shift=true)
     -> (q_vals, omega_vals, S_qw)
 
 Full pipeline: C(j,t) → S(q,omega) in one call.
-
-Steps:
-  1. `spatial_ft`   : C(j,t) → C(q,t), phase referenced to source site i0
-  2. `apply_window` : C(q,t) → C(q,t) * w(t)   [Gaussian]
-  3. `temporal_ft`  : C(q,t) → S(q,omega)
-
-# Arguments
-- `C_jt  :: Matrix{ComplexF64}` — N × T correlator (rows=sites, cols=times)
-- `times :: Vector{Float64}`    — T uniformly-spaced time points
-- `i0    :: Int`                — 1-indexed source/reference site
-                                   (the site where Sᶻ was applied at t=0)
-
-# Keyword arguments
-- `sigma  :: Real`  — Gaussian window width (default: t_max/4)
-- `shift  :: Bool`  — if true (default), apply fftshift so that q ∈ (-π, π]
-                      and omega is ordered from -omega_max to +omega_max
-
-# Returns
-- `q_vals    :: Vector{Float64}` — N momenta
-- `omega_vals:: Vector{Float64}` — Nomega frequencies
-- `S_qw      :: Matrix{Float64}` — N × Nomega spectral weight
-
-# Example
-```julia
-i0 = (N+1) ÷ 2
-q, omega, Sqw = compute_sqw(C_jt, times, i0; sigma=tmax/4)
-heatmap(q, omega, Sqw')
-```
+Uses the standing-wave sine transform and the physical Fourier transform
+with Lorentzian broadening (η) and trapezoidal integration.
 """
 function compute_sqw(
     C_jt::Matrix{ComplexF64},
     times::Vector{Float64},
     i0::Int;
-    sigma::Union{Real, Nothing}=nothing,
-    shift::Bool=true
+    η::Float64 = 0.08,
+    omega_vals::Union{Vector{Float64}, Nothing} = nothing,
+    window_type::Symbol = :none,
+    sigma::Union{Real, Nothing} = nothing,
+    shift::Bool = true
 )
-    q_vals,    C_qt   = spatial_ft(C_jt, i0)
-#     C_qt_w            = apply_window(C_qt, times; sigma=sigma)
-    C_qt_w            = C_qt
-    omega_vals, S_qw  = temporal_ft(C_qt_w, times)
+    q_vals, C_qt = spatial_ft(C_jt, i0)
 
-#     if shift
-        # fftshift reorders both axes: q from [0,2π) → (-π,π]
-        #                              omega from [0,omega_max,-omega_max,0) → [-omega_max,omega_max]
-#         q_vals     = fftshift(q_vals)
-#         omega_vals = fftshift(omega_vals)
-#         S_qw       = fftshift(S_qw, (1, 2))
-#     end
+    T = length(times)
+    dt = times[2] - times[1]
+    omegas = isnothing(omega_vals) ? 2π .* collect(-0.5:1/T:0.5) ./ dt : omega_vals
 
-    return q_vals, omega_vals, S_qw
+    # If sigma is provided, default window_type to :gaussian for backward compatibility
+    w_type = !isnothing(sigma) && window_type == :none ? :gaussian : window_type
+
+    S_qw = temporal_ft(C_qt, times, omegas, η; window_type=w_type, gaussian_sigma=sigma)
+
+    return q_vals, omegas, S_qw
 end
 
 end # module SpectralFunction

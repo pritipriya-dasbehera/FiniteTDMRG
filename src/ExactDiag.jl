@@ -8,7 +8,7 @@ export ed_heisenberg
 export ed_site_operator
 export ed_szsz, ed_szsz_t, ed_szsz_curve
 export ed_gs_szsz_t, ed_gs_szsz_curve
-export ed_cjt, ed_sqw
+export ed_cjt, ed_cjt_gs, ed_sqw
 
 # -----------------------------------------------------------------------
 # No ITensors dependency.  All functions operate on plain Julia matrices.
@@ -279,19 +279,69 @@ function ed_cjt(beta::Real, ed;
     # Pre-compute matrix elements for each probe Sⱼᶻ
     SjE   = [V' * ed_site_operator(j, _Sz, ed) * V for j in 1:N]
 
-    C_jt  = zeros(ComplexF64, N, T)
+    # Pre-compute time-independent amplitude matrices:
+    # M[j][m, n] = 1/Z * e^{-β E_m} * ⟨m|Sz_j|n⟩ ⟨n|Sz_i0|m⟩
+    M = [Matrix{ComplexF64}(undef, dim, dim) for j in 1:N]
+    for j in 1:N
+        for m in 1:dim, n in 1:dim
+            M[j][m, n] = (w[m] / Z) * SjE[j][m, n] * Si0E[n, m]
+        end
+    end
+
+    C_jt = zeros(ComplexF64, N, T)
 
     for (k, t) in enumerate(times)
-        # Phase matrix: phase[m,n] = e^{i(Em - En)t}
-        phase = [exp(im * (evals[m] - evals[n]) * t) for m in 1:dim, n in 1:dim]
+        # Vector of phases: u_m = e^{-i E_m t}
+        u = exp.(-im .* evals .* t)
 
         for j in 1:N
-            # C(j,t) = (1/Z) Σₘₙ e^{-βEₘ} e^{i(Eₘ-Eₙ)t} ⟨m|Sⱼᶻ|n⟩ ⟨n|Sᵢ₀ᶻ|m⟩
-            C_jt[j, k] = sum(
-                w[m] * phase[m, n] * SjE[j][m, n] * Si0E[n, m]
-                for m in 1:dim, n in 1:dim
-            ) / Z
+            # C(j, t) = u' * M_j * u
+            C_jt[j, k] = dot(u, M[j] * u)
         end
+    end
+
+    return times, C_jt
+end
+
+"""
+    ed_cjt_gs(ed; dt=0.05, tmax=10.0) -> (times, C_jt)
+
+Compute the ground-state real-space correlation function:
+    C(j, t) = ⟨0|Sⱼᶻ(t) Sᵢ₀ᶻ(0)|0⟩
+using the fast O(Nt * N * dim) ground-state algorithm from `heis_sqw_obc.jl`.
+"""
+function ed_cjt_gs(ed; dt::Float64=0.05, tmax::Float64=10.0)
+    N     = ed.N
+    i0    = (N + 1) ÷ 2
+    times = collect(0.0:dt:tmax)
+    T     = length(times)
+
+    evals = ed.evals
+    V     = ed.evecs
+    gs    = V[:, 1]
+    dim   = length(gs)
+    E0    = evals[1]
+
+    # |φ⟩ = Sᵢ₀ᶻ|0⟩
+    Si0  = ed_site_operator(i0, _Sz, ed)
+    phi  = Si0 * gs
+    c    = V' * phi  # c[n] = ⟨n|Sᵢ₀ᶻ|0⟩
+
+    # Mrn[j, n] = ⟨n|Sⱼᶻ|0⟩
+    Mrn = Matrix{ComplexF64}(undef, N, dim)
+    for j in 1:N
+        Sj = ed_site_operator(j, _Sz, ed)
+        Mrn[j, :] = V' * (Sj * gs)
+    end
+
+    # A[j, n] = ⟨0|Sⱼᶻ|n⟩⟨n|Sᵢ₀ᶻ|0⟩ = ⟨n|Sⱼᶻ|0⟩* ⟨n|Sᵢ₀ᶻ|0⟩
+    A = conj.(Mrn) .* c'
+    dE = evals .- E0
+
+    C_jt = Matrix{ComplexF64}(undef, N, T)
+    for (k, t) in enumerate(times)
+        phases = exp.(-im .* dE .* t)
+        C_jt[:, k] = A * phases
     end
 
     return times, C_jt
@@ -302,14 +352,14 @@ end
     -> (q_vals, omega_vals, S_qw)
 
 Compute S(q,ω) via exact diagonalization using the center-site convention.
-Internally calls `ed_cjt` then `SpectralFunction.compute_sqw`.
-
-`sigma` and `shift` are forwarded to `SpectralFunction.compute_sqw`.
+If `beta` is `nothing` or `Inf`, uses the fast ground-state algorithm `ed_cjt_gs`.
 """
-function ed_sqw(beta::Real, ed;
+function ed_sqw(beta::Union{Real, Nothing}, ed;
                 dt::Float64=0.05, tmax::Float64=10.0,
                 sigma=nothing, shift::Bool=true)
-    times, C_jt = ed_cjt(beta, ed; dt=dt, tmax=tmax)
+    times, C_jt = (isnothing(beta) || beta == Inf) ?
+        ed_cjt_gs(ed; dt=dt, tmax=tmax) :
+        ed_cjt(beta, ed; dt=dt, tmax=tmax)
     i0 = (ed.N + 1) ÷ 2
     return SpectralFunction.compute_sqw(C_jt, times, i0; sigma=sigma, shift=shift)
 end

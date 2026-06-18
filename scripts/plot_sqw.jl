@@ -15,15 +15,14 @@ using ITensors, ITensorMPS
 # -----------------------------------------------------------------------
 
 # ── Parameters ──────────────────────────────────────────────────────────
-N     = 13        # odd → center site i0 = 6 is well-defined
+N     = 9        # odd → center site i0 = 5 is well-defined
 beta  = 2.0
 h     = 0.0
 tau   = 0.05      # imaginary time step
-dt    = 0.05      # real time step
-tmax  = 1.0      # max real time; frequency resolution Δomega ≈ 2π/tmax
-sigma = tmax / 4  # Gaussian window width
+dt    = 0.50      # real time step
+tmax  = 12.0      # max real time; frequency resolution Δomega ≈ 2π/tmax
 
-i0    = (N + 1) ÷ 2   # center site (= 6 for N=11)
+i0    = (N + 1) ÷ 2   # center site
 
 trunc_thermal = TruncationParams(1e-14, 100)
 trunc_real    = TruncationParams(1e-12, 300)
@@ -43,13 +42,29 @@ times, C_jt_dmrg = realtime_correlation_allsites(
 )
 println("  done. $(size(C_jt_dmrg, 2)) time steps, bond dim growth tracked.")
 
+# Dense frequency grid matching heis_sqw_obc.jl
+omega_vals = collect(LinRange(-4.0, 4.0, 400))
+
 # ── tDMRG: S(q, omega) ──────────────────────────────────────────────────────
-q_dmrg, omega_dmrg, Sqw_dmrg = compute_sqw(C_jt_dmrg, times, i0; sigma=sigma)
+q_dmrg, omega_dmrg, Sqw_dmrg = compute_sqw(
+    C_jt_dmrg, times, i0;
+    η = 0.08,
+    omega_vals = omega_vals,
+    window_type = :none,
+    sigma = nothing
+)
 
 # ── ED: C(j, t) and S(q, omega) ─────────────────────────────────────────────
 println("Computing C(j,t) via ED ...")
 ed = ed_heisenberg(N; h=h)
-q_ed, omega_ed, Sqw_ed = ed_sqw(beta, ed; dt=dt, tmax=tmax, sigma=sigma)
+times_ed, C_jt_ed = ed_cjt(beta, ed; dt=dt, tmax=tmax)
+q_ed, omega_ed, Sqw_ed = compute_sqw(
+    C_jt_ed, times_ed, i0;
+    η = 0.08,
+    omega_vals = omega_vals,
+    window_type = :none,
+    sigma = nothing
+)
 println("  done.")
 
 # ── Difference ───────────────────────────────────────────────────────────
@@ -71,21 +86,21 @@ ax1 = Axis(fig[1, 1],
     xlabel = "q",
     ylabel = "omega",
     title  = "tDMRG  S(q,omega)   N=$N, β=$beta",
-    xticks = ([-π, -π/2, 0, π/2, π], ["-π", "-π/2", "0", "π/2", "π"]),
+    xticks = ([0, π/2, π, 3π/2, 2π], ["0", "π/2", "π", "3π/2", "2π"]),
 )
 
 ax2 = Axis(fig[1, 2],
     xlabel = "q",
     ylabel = "omega",
     title  = "ED  S(q,omega)",
-    xticks = ([-π, -π/2, 0, π/2, π], ["-π", "-π/2", "0", "π/2", "π"]),
+    xticks = ([0, π/2, π, 3π/2, 2π], ["0", "π/2", "π", "3π/2", "2π"]),
 )
 
 ax3 = Axis(fig[1, 3],
     xlabel = "q",
     ylabel = "omega",
     title  = "Difference  (tDMRG − ED)",
-    xticks = ([-π, -π/2, 0, π/2, π], ["-π", "-π/2", "0", "π/2", "π"]),
+    xticks = ([0, π/2, π, 3π/2, 2π], ["0", "π/2", "π", "3π/2", "2π"]),
 )
 
 # S(q,omega) is indexed [q_idx, omega_idx]; heatmap expects (x, y, z) = (q, omega, S)
@@ -104,11 +119,8 @@ Colorbar(fig[1, 4], hm1; label="S(q,omega)")
 Colorbar(fig[1, 5], hm3; label="Δ S(q,omega)")
 
 # ── omega window: focus on the physically relevant range ─────────────────────
-# The Gaussian window already suppresses high-omega noise, but we clip the
-# y-axis to [−omega_cut, omega_cut] to avoid showing the near-zero noise floor.
-omega_cut = π * 10   # adjust as needed (≈ bandwidth for Heisenberg chain)
 for ax in (ax1, ax2, ax3)
-    ylims!(ax, -omega_cut, omega_cut)
+    ylims!(ax, 0.0, 4.0)
 end
 
 mkpath("results")

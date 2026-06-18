@@ -14,43 +14,50 @@ using FFTW
     ω0    = 2.0
     sigma = tmax / 4
 
-    # ── Synthetic C(j,t): plane wave referenced to site j=1
-    #    e^{i q₀ (j-1)} e^{-i ω₀ t} e^{-t²/2σ²}
+    # ── Synthetic C(j,t): standing wave mode n0
+    #    sin(k0 * j) * exp(-im * ω0 * t) * exp(-t²/2σ²)
     # If i0=1 is used, the spatial phase reference matches the input
-    # exactly and the peak should land at exactly (q₀, ω₀).
+    # exactly and the peak should land at exactly (k₀, ω₀) in the positive sector.
+    n0 = 3
+    ks = [π * n / (N + 1) for n in 1:N]
+    k0 = ks[n0]
     C_jt  = ComplexF64[
-        exp(im * q0 * (j-1)) * exp(-im * ω0 * t) * exp(-t^2 / (2sigma^2))
+        sin(k0 * j) * exp(-im * ω0 * t) * exp(-t^2 / (2sigma^2))
         for j in 1:N, t in times
     ]
 
     q_vals, ω_vals, S_qw = compute_sqw(C_jt, times, 1; sigma=sigma, shift=true)
 
     @testset "Output sizes are correct" begin
-        @test length(q_vals)  == N
-        @test length(ω_vals)  == T
-        @test size(S_qw)      == (N, T)
+        @test length(q_vals)  == 2N + 3
+        @test length(ω_vals)  == T + 1
+        @test size(S_qw)      == (2N + 3, T + 1)
     end
 
     @testset "No NaNs or Infs" begin
         @test all(isfinite, S_qw)
     end
 
-    @testset "Peak location matches input (q₀, ω₀) with i0=1" begin
-        idx    = argmax(S_qw)
-        q_peak = q_vals[idx[1]]
+    @testset "Peak location matches input (k₀, ω₀) with i0=1" begin
+        # Find peak in the positive physical standing-wave modes: q_vals[2:(N+1)]
+        S_pos = S_qw[2:(N+1), :]
+        q_pos = q_vals[2:(N+1)]
+
+        idx    = argmax(S_pos)
+        q_peak = q_pos[idx[1]]
         ω_peak = ω_vals[idx[2]]
 
         dq = abs(q_vals[2] - q_vals[1])
         dω = abs(ω_vals[2] - ω_vals[1])
 
-        @test abs(q_peak - q0) <= dq + 1e-10
+        @test abs(q_peak - k0) <= dq + 1e-10
         @test abs(ω_peak - ω0) <= dω + 1e-10
     end
 
     @testset "Peak dominates: S(q₀,ω₀) >> off-peak values" begin
         idx       = argmax(S_qw)
         peak_val  = S_qw[idx]
-        rest      = deleteat!(vec(S_qw), LinearIndices(S_qw)[idx])
+        rest      = deleteat!(vec(copy(S_qw)), LinearIndices(S_qw)[idx])
         rms_rest  = sqrt(sum(abs2, rest) / length(rest))
         @test peak_val > 10 * rms_rest
     end
@@ -89,21 +96,25 @@ using FFTW
     @testset "Peak location is correct for i0 != 1 (regression)" begin
         i0 = (N + 1) ÷ 2   # center site, same convention as realtime_correlation_allsites
 
+        # Standing wave cross-correlator: sin(k0 * j) * sin(k0 * i0)
         C_jt_i0 = ComplexF64[
-            exp(im * q0 * (j - i0)) * exp(-im * ω0 * t) * exp(-t^2 / (2sigma^2))
+            sin(k0 * j) * sin(k0 * i0) * exp(-im * ω0 * t) * exp(-t^2 / (2sigma^2))
             for j in 1:N, t in times
         ]
 
         q_i0, ω_i0, S_i0 = compute_sqw(C_jt_i0, times, i0; sigma=sigma, shift=true)
 
-        idx    = argmax(S_i0)
-        q_peak = q_i0[idx[1]]
+        S_pos  = S_i0[2:(N+1), :]
+        q_pos  = q_i0[2:(N+1)]
+
+        idx    = argmax(S_pos)
+        q_peak = q_pos[idx[1]]
         ω_peak = ω_i0[idx[2]]
 
         dq = abs(q_i0[2] - q_i0[1])
         dω = abs(ω_i0[2] - ω_i0[1])
 
-        @test abs(q_peak - q0) <= dq + 1e-10
+        @test abs(q_peak - k0) <= dq + 1e-10
         @test abs(ω_peak - ω0) <= dω + 1e-10
     end
 
@@ -130,7 +141,7 @@ using FFTW
     @testset "ED S(q,ω) pipeline: shape and finiteness" begin
         ed = ed_heisenberg(5)
         q, ω, Sqw = ed_sqw(1.0, ed; dt=0.1, tmax=2.0)
-        @test size(Sqw, 1) == 5
+        @test size(Sqw, 1) == 2 * 5 + 3
         @test all(isfinite, Sqw)
     end
 

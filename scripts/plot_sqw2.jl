@@ -71,7 +71,7 @@ ax1 = Axis(fig[1, 1],
     xlabel = "q",
     ylabel = "omega",
     title  = "tDMRG  S(q,omega)   N=$N, β=$beta",
-    xticks = ([-π, -π/2, 0, π/2, π], ["-π", "-π/2", "0", "π/2", "π"]),
+    xticks = ([0, π/2, π, 3π/2, 2π], ["0", "π/2", "π", "3π/2", "2π"]),
 )
 
 # ax2 = Axis(fig[1, 2],
@@ -107,9 +107,7 @@ Colorbar(fig[1, 2], hm1; label="S(q,omega)")
 # The Gaussian window already suppresses high-omega noise, but we clip the
 # y-axis to [−omega_cut, omega_cut] to avoid showing the near-zero noise floor.
 omega_cut = π * 10   # adjust as needed (≈ bandwidth for Heisenberg chain)
-for ax in (ax1, ax2, ax3)
-    ylims!(ax, -omega_cut, omega_cut)
-end
+ylims!(ax1, -omega_cut, omega_cut)
 
 mkpath("results")
 outfile = "results/sqw_N$(N)_b$(beta).png"

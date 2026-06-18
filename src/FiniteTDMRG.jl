@@ -74,6 +74,7 @@ export
     ed_gs_szsz_t,
     ed_gs_szsz_curve,
     ed_cjt,
+    ed_cjt_gs,
     ed_sqw
 
 end # module FiniteTDMRG
