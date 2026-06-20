@@ -260,9 +260,9 @@ using exact diagonalization. Source is fixed at the center site i0=(N+1)÷2.
 - `C_jt  :: Matrix{ComplexF64}`    — N × T matrix (rows = sites, cols = times)
 """
 function ed_cjt(beta::Real, ed;
-                dt::Float64=0.05, tmax::Float64=10.0)
+                dt::Float64=0.05, tmax::Float64=10.0,
+                i0::Int = (ed.N + 1) ÷ 2)
     N     = ed.N
-    i0    = (N + 1) ÷ 2
     times = collect(0.0:dt:tmax)
     T     = length(times)
 
@@ -310,9 +310,9 @@ Compute the ground-state real-space correlation function:
     C(j, t) = ⟨0|Sⱼᶻ(t) Sᵢ₀ᶻ(0)|0⟩
 using the fast O(Nt * N * dim) ground-state algorithm from `heis_sqw_obc.jl`.
 """
-function ed_cjt_gs(ed; dt::Float64=0.05, tmax::Float64=10.0)
+function ed_cjt_gs(ed; dt::Float64=0.05, tmax::Float64=10.0,
+                   i0::Int = (ed.N + 1) ÷ 2)
     N     = ed.N
-    i0    = (N + 1) ÷ 2
     times = collect(0.0:dt:tmax)
     T     = length(times)
 
@@ -356,11 +356,11 @@ If `beta` is `nothing` or `Inf`, uses the fast ground-state algorithm `ed_cjt_gs
 """
 function ed_sqw(beta::Union{Real, Nothing}, ed;
                 dt::Float64=0.05, tmax::Float64=10.0,
-                sigma=nothing, shift::Bool=true)
+                sigma=nothing, shift::Bool=true,
+                i0::Int = (ed.N + 1) ÷ 2)
     times, C_jt = (isnothing(beta) || beta == Inf) ?
-        ed_cjt_gs(ed; dt=dt, tmax=tmax) :
-        ed_cjt(beta, ed; dt=dt, tmax=tmax)
-    i0 = (ed.N + 1) ÷ 2
+        ed_cjt_gs(ed; dt=dt, tmax=tmax, i0=i0) :
+        ed_cjt(beta, ed; dt=dt, tmax=tmax, i0=i0)
     return SpectralFunction.compute_sqw(C_jt, times, i0; sigma=sigma, shift=shift)
 end
 

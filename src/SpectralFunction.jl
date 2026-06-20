@@ -226,9 +226,9 @@ function temporal_ft(
     # omega grid: same spacing as fftfreq(T, 1/dt) * 2π, but centered and sorted
     omega_vals = 2π .* collect(-0.5:1/T:0.5) ./ dt
 
-    S_qw = zeros(Float64, N, T+1)
+    S_qw = zeros(Float64, N, T)
 
-    for m in 1:T+1                          # loop over frequencies
+    for m in 1:T                          # loop over frequencies
         omega = omega_vals[m]
         for k in 1:N                      # loop over wavevectors
             acc = zero(ComplexF64)
